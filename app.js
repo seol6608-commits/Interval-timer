@@ -1,4 +1,4 @@
-/* Interval 1.4 — 6 cohesive themes, offline-first PWA, timer and PiP preview.
+/* Interval 1.5 — 6 cohesive themes, offline-first PWA, timer and PiP preview.
    Client-side only. Storage migration from interval.app.v1 keeps prior sessions and records. */
 (() => {
   'use strict';
@@ -26,11 +26,23 @@
   const escapeHtml = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const clamp = (n, low, high) => Math.min(high, Math.max(low, n));
   const id = () => (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') ? crypto.randomUUID() : `p-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  const copyPreset = p => ({ id: p.id, name: p.name, minutes: p.minutes, repeats: p.repeats, ...(p.temporary ? { temporary: true } : {}) });
+  // Integer seconds are canonical; the legacy minutes field is retained for compatibility.
+  const MAX_DURATION_SEC = 720 * 60;
+  const durationSeconds = p => {
+    const raw = Number(p?.durationSec ?? Number(p?.minutes) * 60);
+    return Number.isFinite(raw) && raw > 0 ? clamp(Math.round(raw), 1, MAX_DURATION_SEC) : 900;
+  };
+  const durationLabel = seconds => {
+    const n = Math.max(0, Math.round(Number(seconds)||0));
+    const m = Math.floor(n/60), sec = n%60;
+    return [m ? `${m}분` : '', sec || !m ? `${sec}초` : ''].filter(Boolean).join(' ');
+  };
+  const copyPreset = p => ({ id: p.id, name: p.name, durationSec: durationSeconds(p), minutes: durationSeconds(p)/60, repeats: p.repeats, ...(p.temporary ? { temporary: true } : {}) });
   const safePreset = p => ({
     id: String(p?.id || id()),
     name: String(p?.name || '새 타이머').slice(0, 28),
-    minutes: clamp(Math.round(Number(p?.minutes) || 15), 1, 720),
+    durationSec: durationSeconds(p),
+    minutes: durationSeconds(p)/60,
     repeats: clamp(Math.round(Number(p?.repeats) || 1), 1, 99),
     ...(p?.temporary ? { temporary: true } : {})
   });
@@ -68,7 +80,7 @@
           anchor: Number(legacy.anchor),
           elapsedMs: Math.max(0, Number(legacy.elapsedMs)),
           running: !!legacy.running,
-          totalSec: clamp(Number(legacy.totalSec) || originalPreset.minutes * originalPreset.repeats * 60, 60, 720 * 99 * 60),
+          totalSec: clamp(Number(legacy.totalSec) || durationSeconds(originalPreset) * originalPreset.repeats, 1, MAX_DURATION_SEC * 99),
           bonusSec: Math.max(0, Number(legacy.bonusSec) || 0),
           skippedSec: Math.max(0, Number(legacy.skippedSec) || 0),
           skips: Array.isArray(legacy.skips) ? legacy.skips.filter(e => Number.isInteger(e?.phase) && e.phase >= 1 && e.phase <= originalPreset.repeats).slice(0, originalPreset.repeats) : []
@@ -96,7 +108,7 @@
   let draggedPresetId = null;
   let lastScreenTick = -1;
   let storageWarned = false;
-  let alertTimer = null, alertStartedAt = 0, alertKind = 'off', alertLabel = '';
+  let alertTimer = null, alertStartedAt = 0, alertDuration = 3000, alertKind = 'off', alertLabel = '';
   let watchedSession = null, observedCompleted = 0;
   const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -107,18 +119,25 @@
     alertStartedAt = 0;
     alertKind = 'off';
   }
-  function showRoundAlert(label, kind = data.alertMode) {
+  function showRoundAlert(label, kind = data.alertMode, pulses = 3) {
     if (kind === 'off') return;
     // Never overlap or restart an active burst.
-    if (alertStartedAt && Date.now() - alertStartedAt < 3100) return;
+    if (alertStartedAt && Date.now() - alertStartedAt < alertDuration) {
+      // A delayed tick may cross a short boundary during a burst. Update the label, not the flash cadence.
+      alertLabel = label; $('alertMessage').textContent = label; return;
+    }
     stopRoundAlert();
     alertLabel = label; alertKind = kind; alertStartedAt = Date.now();
+    pulses = clamp(Math.round(pulses), 1, 3); alertDuration = pulses * 1000;
+    document.body.style.setProperty('--alert-pulses', String(pulses));
+    // Force a fresh CSS animation after a previous short burst.
+    void $('roundAlert').offsetWidth;
     $('alertMessage').textContent = label;
     $('roundAlert').dataset.kind = kind;
     $('roundAlert').classList.toggle('preview', !$('dialogLayer').classList.contains('hidden'));
     $('roundAlert').hidden = false;
     document.body.dataset.roundAlert = kind;
-    alertTimer = setTimeout(stopRoundAlert, 3100);
+    alertTimer = setTimeout(stopRoundAlert, alertDuration);
   }
   function syncRoundWatch(now = Date.now(), notify = true) {
     const s = data.session;
@@ -129,12 +148,12 @@
       const pip = $('pipVideo');
       const visible = !document.hidden || document.pictureInPictureElement === pip || pip.webkitPresentationMode === 'picture-in-picture';
       const last = virtualSeconds(s, now) + .0001 >= fullSeconds(s);
-      if (visible) showRoundAlert(last ? '타이머 종료 · 정상 회차 완료!' : `${Math.min(s.preset.repeats, Math.floor(virtualSeconds(s, now) / (s.preset.minutes * 60)))}회차 완료! · 다음 회차 시작`);
+      if (visible) showRoundAlert(last ? '타이머 종료 · 정상 회차 완료!' : `${Math.min(s.preset.repeats, Math.floor(virtualSeconds(s, now) / durationSeconds(s.preset)))}회차 완료! · 다음 회차 시작`, data.alertMode, last ? 3 : Math.min(3,durationSeconds(s.preset)));
     }
     observedCompleted = completed;
   }
   function alertDialog() {
-    openDialog(`<h3 id="dialogTitle">회차 알림 설정</h3><p class="help">정상 종료 시 3초간 시각 효과를 표시합니다. 수동 건너뛰기에는 발생하지 않습니다.</p>
+    openDialog(`<h3 id="dialogTitle">회차 알림 설정</h3><p class="help">정상 종료 시 최대 3초간 시각 효과를 표시합니다. 1~2초 반복은 회차 길이에 맞게 줄입니다. 수동 건너뛰기에는 발생하지 않습니다.</p>
       <div class="alert-options">${Object.entries(ALERT_MODES).map(([key,label]) => `<label class="alert-choice"><input type="radio" name="alertMode" value="${key}" ${key===data.alertMode?'checked':''}> <span>${label}</span></label>`).join('')}</div>
       <div class="dialog-foot"><button class="btn" id="closeDialog" type="button">취소</button><button class="btn" id="previewAlert" type="button">효과 체험</button><button class="btn primary" id="saveAlert" type="button">저장</button></div>`);
     const chosen = () => document.querySelector('input[name="alertMode"]:checked').value;
@@ -176,7 +195,7 @@
   // Each skip advances only the virtual timeline; it never adds to actual study time.
   const virtualSeconds = (s, now = Date.now()) => elapsedSeconds(s, now) + (s.skippedSec || 0);
   const normalCompletions = (s, virtual) => clamp(
-    (virtual + .0001 >= fullSeconds(s) ? s.preset.repeats : Math.min(s.preset.repeats - 1, Math.floor((virtual + .0001) / (s.preset.minutes * 60)))) - (s.skips?.length || 0),
+    (virtual + .0001 >= fullSeconds(s) ? s.preset.repeats : Math.min(s.preset.repeats - 1, Math.floor((virtual + .0001) / durationSeconds(s.preset)))) - (s.skips?.length || 0),
     0, s.preset.repeats - (s.skips?.length || 0)
   );
   function stats(now = Date.now()) {
@@ -184,7 +203,7 @@
     if (!p) return null;
     const s = data.session;
     const done = !s && !!data.lastResult;
-    const phaseDuration = p.minutes * 60;
+    const phaseDuration = durationSeconds(p);
     const total = s ? fullSeconds(s) : (done ? data.lastResult.totalSec : phaseDuration * p.repeats);
     const passed = s ? clamp(virtualSeconds(s, now), 0, total) : (done ? total : 0);
     const skipped = s ? (s.skips?.length || 0) : (done ? data.lastResult.skipped || 0 : 0);
@@ -207,12 +226,12 @@
     const total = fullSeconds(s);
     const actual = Math.min(elapsedSeconds(s, now), Math.max(0, total - (s.skippedSec || 0)));
     const virtual = Math.min(total, virtualSeconds(s, now));
-    if (actual < 1 && !(s.skips?.length)) return;
+    if (actual < 1 && !(s.skips?.length) && status === '중단') return;
     const endTime = (status === '완료' || status === '일부 건너뜀') && s.running
       ? Math.min(now, Math.round(s.anchor + (total - (s.skippedSec || 0)) * 1000 - s.elapsedMs))
       : now;
     const record = {
-      id: id(), name: p.name, minutes: p.minutes, repeats: p.repeats, ...(p.temporary ? {temporary:true} : {}),
+      id: id(), name: p.name, minutes: durationSeconds(p)/60, durationSec: durationSeconds(p), repeats: p.repeats, ...(p.temporary ? {temporary:true} : {}),
       completed: normalCompletions(s, virtual), skipped: s.skips?.length || 0,
       skips: (s.skips || []).map(item => ({ phase:item.phase, actualSec:item.actualSec })),
       elapsedSec: Math.round(actual), start: s.startedAt, end: endTime, status
@@ -239,7 +258,7 @@
     const s = data.session;
     if (!s || !s.running) return;
     syncRoundWatch();
-    if (virtualSeconds(s) + .001 < fullSeconds(s)) return;
+    if (virtualSeconds(s) < fullSeconds(s)) return;
     finalizeSession();
   }
 
@@ -265,7 +284,7 @@
     const now = Date.now();
     const x = stats(now);
     if (!x || x.leftPhase <= 0) return;
-    const phaseAlreadySpent = x.passed - (x.phase - 1) * s.preset.minutes * 60;
+    const phaseAlreadySpent = x.passed - (x.phase - 1) * durationSeconds(s.preset);
     s.skips ||= [];
     if (s.skips.some(e => e.phase === x.phase)) return;
     s.skips.push({ phase: x.phase, actualSec: Math.max(0, Math.round(phaseAlreadySpent)) });
@@ -282,7 +301,7 @@
   function beginSession(p, now = Date.now()) {
     stopRoundAlert();
     data.lastResult = null;
-    data.session = { presetId: p.id, preset: copyPreset(p), startedAt: now, anchor: now, elapsedMs: 0, running: true, totalSec: p.minutes * p.repeats * 60, bonusSec: 0, skippedSec: 0, skips: [] };
+    data.session = { presetId: p.id, preset: copyPreset(p), startedAt: now, anchor: now, elapsedMs: 0, running: true, totalSec: durationSeconds(p) * p.repeats, bonusSec: 0, skippedSec: 0, skips: [] };
     syncRoundWatch(now, false);
   }
   function startPause() {
@@ -342,7 +361,7 @@
       row.className = 'preset' + ((data.session ? data.session.presetId : data.lastResult?.preset?.temporary ? null : data.selected) === p.id ? ' active' : '');
       row.dataset.id = p.id;
       row.draggable = true;
-      row.innerHTML = `<button type="button" class="preset-main" aria-label="${escapeHtml(p.name)} 선택"><span class="dot"></span><span class="ptext"><span class="pname">${escapeHtml(p.name)}</span><span class="sub">${p.repeats===1?`${p.minutes}분 · 단일`:`${p.minutes}분 × ${p.repeats}회`}</span></span></button><button type="button" class="preset-menu" aria-label="${escapeHtml(p.name)} 관리: 수정, 복제, 삭제, 순서 변경">⋯</button>`;
+      row.innerHTML = `<button type="button" class="preset-main" aria-label="${escapeHtml(p.name)} 선택"><span class="dot"></span><span class="ptext"><span class="pname">${escapeHtml(p.name)}</span><span class="sub">${p.repeats===1?`${durationLabel(durationSeconds(p))} · 단일`:`${durationLabel(durationSeconds(p))} × ${p.repeats}회`}</span></span></button><button type="button" class="preset-menu" aria-label="${escapeHtml(p.name)} 관리: 수정, 복제, 삭제, 순서 변경">⋯</button>`;
       row.querySelector('.preset-main').addEventListener('click', () => choosePreset(p.id));
       row.querySelector('.preset-menu').addEventListener('click', () => presetActions(p.id));
       row.addEventListener('dragstart', e => {
@@ -398,29 +417,35 @@
   document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('dialogLayer').classList.contains('hidden')) closeDialog(); });
 
   function modeFields(p) {
-    const repeat = p.repeats > 1;
+    const repeat = p.repeats > 1, duration = durationSeconds(p);
     return `<fieldset class="mode-field"><legend>실행 모드</legend><div class="mode-toggle">
       <label><input type="radio" name="timerMode" value="single" ${repeat?'':'checked'}><span>단일 모드</span></label>
       <label><input type="radio" name="timerMode" value="repeat" ${repeat?'checked':''}><span>반복 모드</span></label></div></fieldset>
-      <div class="cols"><div class="field"><label id="minutesLabel" for="pMinutes">${repeat?'회차당 시간 (분)':'타이머 시간 (분)'}</label><input id="pMinutes" type="number" inputmode="numeric" required min="1" max="720" step="1" value="${p.minutes}"></div>
-      <div class="field" id="repeatField" ${repeat?'':'hidden'}><label for="pRepeats">반복 횟수 (회)</label><input id="pRepeats" type="number" inputmode="numeric" min="2" max="99" step="1" value="${repeat?p.repeats:3}" ${repeat?'required':'disabled'}></div></div>
+      <div class="duration-label" id="minutesLabel">${repeat?'회차당 시간':'타이머 시간'}</div>
+      <div class="duration-fields"><div class="field"><label for="pMinutes">분</label><input id="pMinutes" type="number" inputmode="numeric" min="0" max="720" step="1" value="${Math.floor(duration/60)}"></div>
+      <div class="field"><label for="pSeconds">초</label><input id="pSeconds" type="number" inputmode="numeric" min="0" max="59" step="1" value="${duration%60}"></div></div>
+      <div class="field" id="repeatField" ${repeat?'':'hidden'}><label for="pRepeats">반복 횟수 (회)</label><input id="pRepeats" type="number" inputmode="numeric" min="2" max="99" step="1" value="${repeat?p.repeats:3}" ${repeat?'required':'disabled'}></div>
       <div class="timer-total">총 실행 시간 <strong id="timerTotal"></strong></div>`;
   }
   function bindModeFields() {
     const isRepeat = () => document.querySelector('input[name="timerMode"]:checked').value === 'repeat';
-    const values = () => ({ minutes: Number($('pMinutes').value), repeats: isRepeat()?Number($('pRepeats').value):1 });
+    const values = () => {
+      const minutes = Number($('pMinutes').value), seconds = Number($('pSeconds').value);
+      const durationSec = Number.isInteger(minutes) && minutes >= 0 && minutes <= 720 && Number.isInteger(seconds) && seconds >= 0 && seconds <= 59 ? minutes*60+seconds : NaN;
+      return { durationSec, repeats: isRepeat()?Number($('pRepeats').value):1 };
+    };
     const sync = () => {
       const repeat = isRepeat();
       $('repeatField').hidden = !repeat; $('pRepeats').disabled = !repeat; $('pRepeats').required = repeat;
-      $('minutesLabel').textContent = repeat?'회차당 시간 (분)':'타이머 시간 (분)';
-      const {minutes,repeats} = values();
-      $('timerTotal').textContent = minutes > 0 && repeats > 0 ? `${minutes*repeats}분` : '—';
+      $('minutesLabel').textContent = repeat?'회차당 시간':'타이머 시간';
+      const {durationSec,repeats} = values();
+      $('timerTotal').textContent = validTimer(durationSec,repeats) ? durationLabel(durationSec*repeats) : '—';
     };
     document.querySelectorAll('input[name="timerMode"]').forEach(el=>el.addEventListener('change',sync));
-    $('pMinutes').addEventListener('input',sync); $('pRepeats').addEventListener('input',sync); sync();
+    $('pMinutes').addEventListener('input',sync); $('pSeconds').addEventListener('input',sync); $('pRepeats').addEventListener('input',sync); sync();
     return values;
   }
-  const validTimer = (minutes,repeats) => Number.isInteger(minutes) && minutes>=1 && minutes<=720 && Number.isInteger(repeats) && repeats>=1 && repeats<=99;
+  const validTimer = (durationSec,repeats) => Number.isInteger(durationSec) && durationSec>=1 && durationSec<=MAX_DURATION_SEC && Number.isInteger(repeats) && repeats>=1 && repeats<=99;
   function quickStartDialog() {
     openDialog(`<h3 id="dialogTitle">⚡ 빠른 시작</h3><p class="help">목록에 타이머를 추가하지 않고 즉시 실행합니다. 실행 기록은 유지됩니다.</p>
       <form id="quickForm"><div class="field"><label for="pName">타이머 이름 (선택)</label><input id="pName" maxlength="28" autocomplete="off" placeholder="일회성 타이머"></div>
@@ -429,13 +454,13 @@
     const values = bindModeFields();
     $('quickForm').addEventListener('submit', e => {
       e.preventDefault();
-      const {minutes,repeats} = values();
-      if (!validTimer(minutes,repeats)) return toast('시간과 반복 횟수를 확인해주세요.');
+      const {durationSec,repeats} = values();
+      if (!validTimer(durationSec,repeats)) return toast('시간과 반복 횟수를 확인해주세요.');
       finishIfNeeded();
       if (data.session && !window.confirm('현재 타이머를 중단하고 빠른 시작을 실행할까요? 진행된 시간은 기록으로 남습니다.')) return;
       if (data.session) recordSession('중단');
       const name = $('pName').value.trim() || '일회성 타이머';
-      closeDialog(); beginSession({id:id(), name, minutes, repeats, temporary:true});
+      closeDialog(); beginSession({id:id(), name, durationSec, minutes:durationSec/60, repeats, temporary:true});
       save(); renderPresets(); render(true); drawPip();
     });
   }
@@ -454,11 +479,11 @@
     $('presetForm').addEventListener('submit', e => {
       e.preventDefault();
       const name = $('pName').value.trim();
-      const {minutes,repeats} = values();
-      if (!name || !validTimer(minutes,repeats)) return toast('이름, 회차 시간(1~720분), 반복 횟수(2~99회)를 확인해주세요.');
-      if (editing) Object.assign(original, { name, minutes, repeats });
+      const {durationSec,repeats} = values();
+      if (!name || !validTimer(durationSec,repeats)) return toast('이름, 회차 시간(1초~720분), 반복 횟수(2~99회)를 확인해주세요.');
+      if (editing) Object.assign(original, { name, durationSec, minutes:durationSec/60, repeats });
       else {
-        const next = { id: id(), name, minutes, repeats };
+        const next = { id: id(), name, durationSec, minutes:durationSec/60, repeats };
         data.presets.push(next);
         if (!data.session) { data.selected = next.id; data.lastResult = null; }
       }
@@ -482,7 +507,7 @@
     if (!p) return;
     const i = data.presets.indexOf(p);
     openDialog(`<h3 id="dialogTitle">타이머 관리</h3>
-      <p class="help"><strong>${escapeHtml(p.name)}</strong><br>${p.minutes}분 × ${p.repeats}회</p>
+      <p class="help"><strong>${escapeHtml(p.name)}</strong><br>${durationLabel(durationSeconds(p))} × ${p.repeats}회</p>
       <div class="row-label">수정 · 복제 · 삭제</div>
       <div class="action-grid">
         <button id="actionEdit" class="action" type="button">✎ 수정<span class="hint">시간·이름·횟수 변경</span></button>
@@ -519,7 +544,7 @@
     const day = localDay(Date.now());
     const rows = data.records.filter(r => localDay(r.start) === day);
     const total = rows.reduce((sum, r) => sum + (Number(r.elapsedSec) || 0), 0);
-    $('recordSum').textContent = rows.length ? `${rows.length}세션 · ${Math.round(total / 60)}분 기록` : '아직 기록이 없습니다';
+    $('recordSum').textContent = rows.length ? `${rows.length}세션 · ${durationLabel(total)} 기록` : '아직 기록이 없습니다';
   }
 
   function render(force = false) {
@@ -548,7 +573,7 @@
     }
     const { p, s, done } = x;
     $('currentName').textContent = p.name;
-    $('currentSpec').textContent = `${p.temporary?'일회성 · ':''}${p.repeats===1?`단일 모드 · ${p.minutes}분`:`${p.minutes}분 × ${p.repeats}회 · 기본 ${p.minutes * p.repeats}분`}`;
+    $('currentSpec').textContent = `${p.temporary?'일회성 · ':''}${p.repeats===1?`단일 모드 · ${durationLabel(durationSeconds(p))}`:`${durationLabel(durationSeconds(p))} × ${p.repeats}회 · 기본 ${durationLabel(durationSeconds(p)*p.repeats)}`}`;
     $('clock').textContent = timeText(x.leftPhase);
     $('phase').textContent = `${x.phase} / ${p.repeats}회차`;
     $('finish').textContent = done ? (data.lastResult?.skipped ? '건너뛴 회차 포함 · 종료' : '모든 회차 완료') : s?.running
@@ -579,7 +604,7 @@
     const rows = data.records.map(r => {
       const start = Number(r.start) || Date.now();
       const dt = new Date(start).toLocaleString('ko-KR', { month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit' });
-      return `<div class="record-row"><div><div class="record-title">${escapeHtml(r.name || '타이머')}</div><div class="record-sub">${escapeHtml(dt)} · ${Number(r.minutes)||0}분 × ${Number(r.repeats)||0}회 · 실제 ${timeText(Number(r.elapsedSec)||0)}<br>정상 완료 ${Number(r.completed)||0}/${Number(r.repeats)||0} · 건너뜀 ${Number(r.skipped)||0}회</div></div><span class="tag ${r.status === '완료' ? '' : 'partial'}">${escapeHtml(r.status || '기록')}</span></div>`;
+      return `<div class="record-row"><div><div class="record-title">${escapeHtml(r.name || '타이머')}</div><div class="record-sub">${escapeHtml(dt)} · ${durationLabel(r.durationSec ?? Number(r.minutes)*60)} × ${Number(r.repeats)||0}회 · 실제 ${timeText(Number(r.elapsedSec)||0)}<br>정상 완료 ${Number(r.completed)||0}/${Number(r.repeats)||0} · 건너뜀 ${Number(r.skipped)||0}회</div></div><span class="tag ${r.status === '완료' ? '' : 'partial'}">${escapeHtml(r.status || '기록')}</span></div>`;
     }).join('');
     openDialog(`<h3 id="dialogTitle">타이머 기록</h3><p class="help">완료·중단한 세션을 현재 기기에 저장합니다. 삭제한 프리셋의 기록도 유지됩니다.</p>
       <div style="max-height:48vh;overflow:auto">${rows || '<p style="color:#8793a3">아직 저장된 기록이 없습니다.</p>'}</div>
@@ -587,8 +612,8 @@
     $('csvExport').addEventListener('click', exportCSV);
   }
   function exportCSV() {
-    const headers = ['상태', '타이머', '시작시각', '종료시각', '설정분', '반복횟수', '완료횟수', '실제초', '건너뛴횟수', '건너뛴회차정보'];
-    const rows = data.records.map(r => [r.status, r.name, new Date(r.start).toISOString(), new Date(r.end).toISOString(), r.minutes, r.repeats, r.completed, r.elapsedSec, Number(r.skipped)||0, (r.skips||[]).map(e => `${e.phase}회차:${e.actualSec}초`).join('; ')]);
+    const headers = ['상태', '타이머', '시작시각', '종료시각', '설정분', '반복횟수', '완료횟수', '실제초', '건너뛴횟수', '건너뛴회차정보', '설정초'];
+    const rows = data.records.map(r => [r.status, r.name, new Date(r.start).toISOString(), new Date(r.end).toISOString(), r.minutes, r.repeats, r.completed, r.elapsedSec, Number(r.skipped)||0, (r.skips||[]).map(e => `${e.phase}회차:${e.actualSec}초`).join('; '), r.durationSec ?? Math.round(Number(r.minutes)*60)]);
     const csv = [headers, ...rows].map(row => row.map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',')).join('\r\n');
     const url = URL.createObjectURL(new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8' }));
     const a = document.createElement('a'); a.href = url; a.download = 'Interval-records.csv'; a.click();
@@ -622,7 +647,7 @@
     ctx.fillStyle = palette.accent; const width = 536 * x.phasePct;
     if (width > 0) { roundRect(ctx, 52, 291, Math.max(3, width), 11, 6); ctx.fill(); }
     const alertElapsed = Date.now() - alertStartedAt;
-    if (alertStartedAt && alertElapsed < 3100) {
+    if (alertStartedAt && alertElapsed < alertDuration) {
       const fraction = (alertElapsed % 1000) / 1000;
       const pulse = reducedMotion() ? 0 : Math.max(0, Math.sin(fraction * Math.PI));
       ctx.save();
@@ -727,8 +752,8 @@
       el.textContent = '오프라인 설치 미지원 환경'; el.dataset.state = 'warn'; return;
     }
     try {
-      const cache = await caches.open('interval-shell-1.4.0');
-      const must = ['./index.html', './styles.css?v=1.4.0', './app.js?v=1.4.0'];
+      const cache = await caches.open('interval-shell-1.5.0');
+      const must = ['./index.html', './styles.css?v=1.5.0', './app.js?v=1.5.0'];
       const checks = await Promise.all(must.map(path => cache.match(path)));
       const ready = checks.every(Boolean);
       el.textContent = ready ? '오프라인 사용 준비 완료' : '오프라인 파일 저장 중';
