@@ -1,10 +1,10 @@
-/* Interval 1.3.1 — offline app shell. Works at GitHub Pages project subpaths. */
-const CACHE = 'interval-shell-1.3.1';
+/* Interval 1.4 — offline app shell. Works at GitHub Pages project subpaths. */
+const CACHE = 'interval-shell-1.4.0';
 const APP_FILES = [
   './',
   './index.html',
-  './styles.css?v=1.3.1',
-  './app.js?v=1.3.1',
+  './styles.css?v=1.4.0',
+  './app.js?v=1.4.0',
   './manifest.webmanifest',
   './icon.svg',
   './icon-192.png',
@@ -22,8 +22,7 @@ self.addEventListener('install', event => {
 self.addEventListener('activate', event => {
   event.waitUntil((async () => {
     const names = await caches.keys();
-    const keep = new Set([CACHE, 'interval-shell-1.3.0']);
-    await Promise.all(names.filter(name => name.startsWith('interval-') && !keep.has(name)).map(name => caches.delete(name)));
+    await Promise.all(names.filter(name => name.startsWith('interval-') && name !== CACHE).map(name => caches.delete(name)));
     await self.clients.claim();
   })());
 });
